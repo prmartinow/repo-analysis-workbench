@@ -1,9 +1,11 @@
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import math
 import os
+import tempfile
 import threading
 import time
 from collections import Counter
@@ -16,7 +18,8 @@ from embeddings.units import build_retrieval_units
 from embeddings.providers import (
     DEFAULT_HASHING_MODEL,
     embed_with_openai,
-    embed_with_qwen,
+    check_contract,
+    qwen_batch_with_contract,
     openai_embeddings_available,
     qwen_embeddings_available,
     resolve_embedding_provider,
@@ -52,6 +55,35 @@ def qwen_heartbeat_interval_seconds() -> float:
 
 
 def build_embedding_index(
+    search_root: Path,
+    repo_name: str,
+    *,
+    provider: str | None = None,
+    model: str | None = None,
+    progress_callback: ProgressCallback | None = None,
+) -> Dict[str, object]:
+    repo_root = search_root / repo_name
+    repo_root.mkdir(parents=True, exist_ok=True)
+    with (repo_root / ".embedding-build.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _build_embedding_index(search_root, repo_name, provider=provider, model=model,
+                                      progress_callback=progress_callback)
+
+
+def write_json_atomic(path: Path, payload: dict) -> None:
+    with tempfile.NamedTemporaryFile(mode="w", dir=path.parent, encoding="utf-8", delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump(payload, handle, indent=2)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+
+def _build_embedding_index(
     search_root: Path,
     repo_name: str,
     *,
@@ -122,27 +154,9 @@ def build_embedding_index(
 
     repo_root = search_root / repo_name
     repo_root.mkdir(parents=True, exist_ok=True)
-    with (repo_root / "embedding_index.json").open("w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=False)
-        handle.write("\n")
-    with (repo_root / "embedding_manifest.json").open("w", encoding="utf-8") as handle:
-        json.dump(
-            {
-                "schema_version": SCHEMA_VERSION,
-                "repo": repo_name,
-                "generated_at": payload["generated_at"],
-                "provider": payload["provider"],
-                "model": payload["model"],
-                "model_backed": payload["model_backed"],
-                "dimensions": payload["dimensions"],
-                "vector_format": payload["vector_format"],
-                "summary": payload["summary"],
-            },
-            handle,
-            indent=2,
-            sort_keys=False,
-        )
-        handle.write("\n")
+    manifest = {k: v for k, v in payload.items() if k != "documents"}
+    write_json_atomic(repo_root / "embedding_index.json", payload)
+    write_json_atomic(repo_root / "embedding_manifest.json", manifest)
 
     if payload["provider"] == "qwen":
         clear_qwen_embedding_checkpoint(search_root, repo_name, model_name)
@@ -354,7 +368,7 @@ def build_qwen_embedding_payload(
             }
         )
 
-    def embed_batch(batch: Sequence[Dict[str, object]], batch_index: int, processed_docs: int, total_docs: int) -> List[List[float]]:
+    def embed_batch(batch: Sequence[Dict[str, object]], batch_index: int, processed_docs: int, total_docs: int):
         texts = [str(document["content"] or "") for document in batch]
         input_chars = sum(len(text) for text in texts)
         started = time.perf_counter()
@@ -383,7 +397,7 @@ def build_qwen_embedding_payload(
             thread = threading.Thread(target=heartbeat_loop, name="qwen-embed-heartbeat", daemon=True)
             thread.start()
         try:
-            return embed_with_qwen(
+            return qwen_batch_with_contract(
                 texts,
                 model_name,
                 headers={
@@ -403,7 +417,7 @@ def build_qwen_embedding_payload(
     emit("qwen_embed_started", provider="qwen", model=model_name)
 
     checkpoint_path, checkpoint_meta_path = qwen_embedding_checkpoint_paths(search_root, repo_name, model_name)
-    checkpoint_records = load_qwen_embedding_checkpoint(
+    contract, checkpoint_records = load_qwen_embedding_checkpoint(
         checkpoint_path,
         checkpoint_meta_path,
         repo_name=repo_name,
@@ -417,13 +431,6 @@ def build_qwen_embedding_payload(
             documents=len(checkpoint_records),
             checkpoint=str(checkpoint_path),
         )
-    initialize_qwen_embedding_checkpoint(
-        checkpoint_path,
-        checkpoint_meta_path,
-        repo_name=repo_name,
-        model_name=model_name,
-    )
-
     embedded_documents = list(checkpoint_records)
     seen_doc_ids = {str(document.get("doc_id") or "") for document in embedded_documents}
     processed_docs = len(embedded_documents)
@@ -448,7 +455,15 @@ def build_qwen_embedding_payload(
                 total_docs=total_docs_hint,
             )
             try:
-                vectors = embed_batch(batch, batch_index, processed_docs, total_docs_hint)
+                vectors, returned = embed_batch(batch, batch_index, processed_docs, total_docs_hint)
+                if contract is None:
+                    check_contract(returned)
+                    contract = returned
+                    initialize_qwen_embedding_checkpoint(checkpoint_path, checkpoint_meta_path,
+                                                         repo_name=repo_name, model_name=model_name,
+                                                         contract=contract)
+                else:
+                    require_compatible_contract(contract, returned)
             except Exception as exc:
                 emit(
                     "qwen_embed_batch_failed",
@@ -502,6 +517,7 @@ def build_qwen_embedding_payload(
         "model": model_name,
         "model_backed": True,
         "dimensions": dimensions,
+        "embedding_contract": contract,
         "vector_format": "dense",
         "documents": embedded_documents,
         "summary": {
@@ -514,7 +530,7 @@ def build_qwen_embedding_payload(
 def qwen_embedding_checkpoint_paths(search_root: Path, repo_name: str, model_name: str) -> tuple[Path, Path]:
     repo_root = search_root / repo_name
     safe_model_name = "".join(ch if ch.isalnum() or ch in {"-", "_", "."} else "_" for ch in model_name)
-    base = repo_root / f"embedding_index.qwen.{safe_model_name}.checkpoint"
+    base = repo_root / f"embedding_index.qwen.{safe_model_name}.v2.checkpoint"
     return base.with_suffix(".jsonl"), base.with_suffix(".meta.json")
 
 
@@ -524,7 +540,9 @@ def initialize_qwen_embedding_checkpoint(
     *,
     repo_name: str,
     model_name: str,
+    contract: dict,
 ) -> None:
+    check_contract(contract)
     checkpoint_path.parent.mkdir(parents=True, exist_ok=True)
     metadata = {
         "schema_version": SCHEMA_VERSION,
@@ -534,9 +552,8 @@ def initialize_qwen_embedding_checkpoint(
         "vector_format": "dense",
         "unit_schema": "retrieval_units",
     }
-    with checkpoint_meta_path.open("w", encoding="utf-8") as handle:
-        json.dump(metadata, handle, indent=2, sort_keys=False)
-        handle.write("\n")
+    metadata["embedding_contract"] = contract
+    write_json_atomic(checkpoint_meta_path, metadata)
     checkpoint_path.touch(exist_ok=True)
 
 
@@ -546,13 +563,14 @@ def load_qwen_embedding_checkpoint(
     *,
     repo_name: str,
     model_name: str,
-) -> List[Dict[str, object]]:
-    if not checkpoint_path.exists() or not checkpoint_meta_path.exists():
-        return []
-    try:
-        metadata = json.loads(checkpoint_meta_path.read_text(encoding="utf-8"))
-    except Exception:
-        return []
+) -> tuple[dict | None, List[Dict[str, object]]]:
+    if not checkpoint_meta_path.exists():
+        if checkpoint_path.exists() and checkpoint_path.stat().st_size:
+            raise RuntimeError("Missing metadata for an existing embedding checkpoint")
+        return None, []
+    metadata = json.loads(checkpoint_meta_path.read_text(encoding="utf-8"))
+    contract = metadata.get("embedding_contract")
+    check_contract(contract)
     expected = {
         "schema_version": SCHEMA_VERSION,
         "repo": repo_name,
@@ -562,7 +580,9 @@ def load_qwen_embedding_checkpoint(
         "unit_schema": "retrieval_units",
     }
     if any(metadata.get(key) != value for key, value in expected.items()):
-        return []
+        raise RuntimeError("Embedding checkpoint has incompatible metadata")
+    if not checkpoint_path.exists():
+        return contract, []
 
     records: List[Dict[str, object]] = []
     seen_doc_ids = set()
@@ -580,11 +600,11 @@ def load_qwen_embedding_checkpoint(
                 continue
             if not record.get("unit_id") or not record.get("source_doc_id"):
                 continue
-            if not isinstance(record.get("vector"), list):
-                continue
+            if not isinstance(record.get("vector"), list) or len(record["vector"]) != contract["dimensions"]:
+                raise RuntimeError("Embedding checkpoint contains an incompatible vector")
             records.append(record)
             seen_doc_ids.add(doc_id)
-    return records
+    return contract, records
 
 
 def append_qwen_embedding_checkpoint(checkpoint_path: Path, records: Sequence[Dict[str, object]]) -> None:
@@ -605,6 +625,13 @@ def clear_qwen_embedding_checkpoint(search_root: Path, repo_name: str, model_nam
             path.unlink()
         except FileNotFoundError:
             pass
+
+
+def require_compatible_contract(stored: dict, served: dict) -> None:
+    check_contract(stored)
+    check_contract(served)
+    if any(stored[key] != served[key] for key in ("id", "dimensions", "input_prompt_hash")):
+        raise RuntimeError("Local embedding identity changed. Select the original encoder or rebuild the index.")
 
 
 def query_embedding_index(
@@ -639,7 +666,14 @@ def query_embedding_index(
     elif provider == "qwen":
         if not qwen_embeddings_available():
             raise RuntimeError("Embedding index uses Qwen, but no endpoint URL is configured")
-        query_vector = embed_with_qwen([query], str(payload["model"]))[0]
+        stored = payload.get("embedding_contract")
+        check_contract(stored)
+        if payload.get("dimensions") != stored["dimensions"]:
+            raise RuntimeError("Index dimensions do not match its stored embedding contract")
+        query_vectors, served = qwen_batch_with_contract([query], str(payload["model"]),
+                                                         headers={"X-Workload": "interactive"})
+        require_compatible_contract(stored, served)
+        query_vector = query_vectors[0]
         query_norm = 1.0 if query_vector else 0.0
     else:
         raw_query_vector = embed_tokens(query_tokens, None, max(len(documents), 1))
@@ -653,7 +687,10 @@ def query_embedding_index(
     grouped_unit_hits: Dict[str, List[Dict[str, object]]] = {}
     for document in documents:
         if vector_format == "dense":
-            similarity = dense_dot_product(query_vector, [float(value) for value in document.get("vector", [])])
+            values = document.get("vector", [])
+            if len(values) != len(query_vector):
+                raise RuntimeError("Stored dense vector width differs from query vector width")
+            similarity = dense_dot_product(query_vector, [float(value) for value in values])
         else:
             doc_vector = {int(index): float(value) for index, value in document["vector"].items()}
             similarity = dot_product(query_vector, doc_vector)

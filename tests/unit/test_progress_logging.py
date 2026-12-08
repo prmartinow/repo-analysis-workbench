@@ -17,6 +17,10 @@ from embeddings.providers import embed_with_qwen
 from rerank.fusion import qwen_rerank
 
 
+CONTRACT = {"schema_version": 1, "id": "sha256:" + "a" * 64, "dimensions": 2,
+            "input_prompt_hash": "sha256:" + "b" * 64}
+
+
 class ProgressLoggingTest(unittest.TestCase):
     def test_enrich_progress_estimate_adds_rate_percent_and_eta(self) -> None:
         payload = enrich_progress_estimate(
@@ -96,7 +100,7 @@ class ProgressLoggingTest(unittest.TestCase):
             with (
                 mock.patch("embeddings.indexer.qwen_embeddings_available", return_value=True),
                 mock.patch("embeddings.indexer.iter_search_documents", return_value=[documents]),
-                mock.patch("embeddings.indexer.embed_with_qwen", return_value=[[1.0, 0.0]]) as embed,
+                mock.patch("embeddings.indexer.qwen_batch_with_contract", return_value=([[1.0, 0.0]], CONTRACT)) as embed,
             ):
                 build_qwen_embedding_payload(Path(tmpdir), "demo", "text", progress_callback=events.append)
 
@@ -133,14 +137,14 @@ class ProgressLoggingTest(unittest.TestCase):
 
         def slow_embed(_texts, _model, **_kwargs):
             time.sleep(0.05)
-            return [[1.0, 0.0]]
+            return [[1.0, 0.0]], CONTRACT
 
         with tempfile.TemporaryDirectory() as tmpdir:
             with (
                 mock.patch.dict("os.environ", {"REPO_ANALYSIS_QWEN_HEARTBEAT_SECONDS": "0.01"}),
                 mock.patch("embeddings.indexer.qwen_embeddings_available", return_value=True),
                 mock.patch("embeddings.indexer.iter_search_documents", return_value=[documents]),
-                mock.patch("embeddings.indexer.embed_with_qwen", side_effect=slow_embed),
+                mock.patch("embeddings.indexer.qwen_batch_with_contract", side_effect=slow_embed),
             ):
                 build_qwen_embedding_payload(Path(tmpdir), "demo", "text", progress_callback=events.append)
 
@@ -173,7 +177,7 @@ class ProgressLoggingTest(unittest.TestCase):
             with (
                 mock.patch("embeddings.indexer.qwen_embeddings_available", return_value=True),
                 mock.patch("embeddings.indexer.iter_search_documents", return_value=[documents]),
-                mock.patch("embeddings.indexer.embed_with_qwen", side_effect=RuntimeError("queue wait timed out")) as embed,
+                mock.patch("embeddings.indexer.qwen_batch_with_contract", side_effect=RuntimeError("queue wait timed out")) as embed,
             ):
                 with self.assertRaises(RuntimeError):
                     build_qwen_embedding_payload(Path(tmpdir), "demo", "text", progress_callback=events.append)

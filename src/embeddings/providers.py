@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import urllib.error
 import urllib.request
 from typing import Iterable, List, Sequence
@@ -89,7 +90,7 @@ def embed_with_openai(texts: Sequence[str], model: str) -> List[List[float]]:
     return [normalize_dense_vector([float(value) for value in vector]) for vector in vectors]
 
 
-def embed_with_qwen(texts: Sequence[str], model: str, *, headers: dict[str, object] | None = None) -> List[List[float]]:
+def _qwen_response(texts: Sequence[str], model: str, *, headers: dict[str, object] | None = None) -> dict:
     request_headers = {
         "Content-Type": "application/json",
         "X-Caller": "repo-analysis",
@@ -116,11 +117,38 @@ def embed_with_qwen(texts: Sequence[str], model: str, *, headers: dict[str, obje
     except urllib.error.URLError as exc:
         raise RuntimeError(f"Qwen embeddings request failed: {exc}") from exc
 
-    data = payload.get("data", [])
-    vectors = [item.get("embedding", []) for item in sorted(data, key=lambda item: int(item.get("index", 0)))]
-    if len(vectors) != len(texts):
-        raise RuntimeError("Qwen embeddings response size did not match request size")
-    return [normalize_dense_vector([float(value) for value in vector]) for vector in vectors]
+    return payload
+
+
+def qwen_vectors(payload: dict, size: int) -> List[List[float]]:
+    rows = sorted(payload.get("data", []), key=lambda row: row["index"])
+    if [row["index"] for row in rows] != list(range(size)):
+        raise RuntimeError("Embedding response indices do not match request inputs")
+    return [normalize_dense_vector(row["embedding"]) for row in rows]
+
+
+def check_contract(contract: dict) -> None:
+    if not isinstance(contract, dict) or contract.get("schema_version") != 1:
+        raise RuntimeError("Local embedding identity is missing. Rebuild the index against a contract-aware service.")
+    for key in ("id", "input_prompt_hash"):
+        if not re.fullmatch(r"sha256:[a-f0-9]{64}", str(contract.get(key, ""))):
+            raise RuntimeError(f"Local embedding identity has an invalid {key}")
+    if not isinstance(contract.get("dimensions"), int) or contract["dimensions"] <= 0:
+        raise RuntimeError("Local embedding identity has invalid dimensions")
+
+
+def qwen_batch_with_contract(texts: Sequence[str], model: str, *, headers=None):
+    payload = _qwen_response(texts, model, headers=headers)
+    contract = payload.get("embedding_contract")
+    check_contract(contract)
+    vectors = qwen_vectors(payload, len(texts))
+    if any(len(vector) != contract["dimensions"] for vector in vectors):
+        raise RuntimeError("Local embedding width does not match the embedding contract")
+    return vectors, contract
+
+
+def embed_with_qwen(texts: Sequence[str], model: str, *, headers: dict[str, object] | None = None) -> List[List[float]]:
+    return qwen_vectors(_qwen_response(texts, model, headers=headers), len(texts))
 
 
 def normalize_dense_vector(vector: Sequence[float]) -> List[float]:

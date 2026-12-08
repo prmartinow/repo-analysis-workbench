@@ -89,3 +89,9 @@ scores back to files or symbols with `maxp`.
 This repo intentionally does not vendor target repositories and does not include project-specific submodules. Point the workbench at local repositories with `--workspace-root` and `--repo`.
 
 Generated artifacts live under `data/` and are gitignored.
+
+### Local embedding index compatibility
+
+The local provider saves the serving model's content-based embedding contract in the index, manifest and resumable checkpoint. Each query verifies the encoder, dimensions and prompt before scoring. A model change behind the `text` alias stops a build or search with a compatibility error.
+
+Build a replacement with `build-embeddings` against the intended encoder. Previously saved local indexes have no verified contract and require re-embedding. Legacy checkpoints remain on disk and a new build uses a separate checkpoint. Back up or snapshot the prior index and manifest before a planned migration. Use the same representative queries and check ranked documents before promoting a new index to other consumers.

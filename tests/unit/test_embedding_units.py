@@ -28,6 +28,10 @@ from embeddings.units import (  # noqa: E402
 from rerank.fusion import candidate_to_rerank_document  # noqa: E402
 
 
+CONTRACT = {"schema_version": 1, "id": "sha256:" + "a" * 64, "dimensions": 2,
+            "input_prompt_hash": "sha256:" + "b" * 64}
+
+
 class EmbeddingUnitsTest(unittest.TestCase):
     def test_code_documents_split_into_bounded_line_windows(self) -> None:
         document = {
@@ -91,15 +95,16 @@ class EmbeddingUnitsTest(unittest.TestCase):
 
         def fake_embed(inputs: list[str], _model_name: str, **_kwargs) -> list[list[float]]:
             embedded_inputs.extend(inputs)
-            return [[1.0, 0.0] for _value in inputs]
+            return [[1.0, 0.0] for _value in inputs], CONTRACT
 
         with tempfile.TemporaryDirectory() as tmpdir:
             with (
                 mock.patch("embeddings.indexer.qwen_embeddings_available", return_value=True),
                 mock.patch("embeddings.indexer.iter_search_documents", return_value=[documents]),
-                mock.patch("embeddings.indexer.embed_with_qwen", side_effect=fake_embed),
+                mock.patch("embeddings.indexer.qwen_batch_with_contract", side_effect=fake_embed),
             ):
                 payload = build_qwen_embedding_payload(Path(tmpdir), "demo", "text")
+                self.assertEqual(payload["embedding_contract"], CONTRACT)
 
         self.assertGreater(len(embedded_inputs), 1)
         self.assertTrue(all(len(value) <= EMBED_CHAR_LIMIT for value in embedded_inputs))
@@ -142,6 +147,7 @@ class EmbeddingUnitsTest(unittest.TestCase):
             initialize_qwen_embedding_checkpoint(
                 checkpoint_path,
                 checkpoint_meta_path,
+                contract=CONTRACT,
                 repo_name="demo",
                 model_name="text",
             )
@@ -155,12 +161,12 @@ class EmbeddingUnitsTest(unittest.TestCase):
 
             def fake_embed(inputs: list[str], _model_name: str, **_kwargs) -> list[list[float]]:
                 embedded_inputs.extend(inputs)
-                return [[1.0, 0.0] for _value in inputs]
+                return [[1.0, 0.0] for _value in inputs], CONTRACT
 
             with (
                 mock.patch("embeddings.indexer.qwen_embeddings_available", return_value=True),
                 mock.patch("embeddings.indexer.iter_search_documents", return_value=[documents]),
-                mock.patch("embeddings.indexer.embed_with_qwen", side_effect=fake_embed),
+                mock.patch("embeddings.indexer.qwen_batch_with_contract", side_effect=fake_embed),
             ):
                 payload = build_qwen_embedding_payload(
                     search_root,
